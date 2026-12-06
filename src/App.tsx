@@ -139,6 +139,7 @@ export default function App() {
   // Modal States
   const [isDispatchModalOpen, setIsDispatchModalOpen] = useState(false);
   const [registroEmEdicao, setRegistroEmEdicao] = useState<RegistroDespacho | null>(null);
+  const [autoPreencherChegada, setAutoPreencherChegada] = useState(false);
   const [viaturasApoio, setViaturasApoio] = useState<ViaturaApoioItem[]>([]);
 
   const [isEscalaModalOpen, setIsEscalaModalOpen] = useState(false);
@@ -627,6 +628,7 @@ export default function App() {
         kmChegada: '',
         operador: operador || ''
       });
+      setAutoPreencherChegada(false);
       setViaturasApoio([]);
       setIsDispatchModalOpen(true);
     } else {
@@ -636,6 +638,7 @@ export default function App() {
       );
       if (openRecord) {
         setRegistroEmEdicao(openRecord);
+        setAutoPreencherChegada(true);
         setViaturasApoio([]);
         setIsDispatchModalOpen(true);
       } else {
@@ -654,6 +657,7 @@ export default function App() {
           kmChegada: '',
           operador: operador || ''
         });
+        setAutoPreencherChegada(false);
         setViaturasApoio([]);
         setIsDispatchModalOpen(true);
       }
@@ -1003,6 +1007,7 @@ export default function App() {
               onOpenEscala={() => setIsEscalaModalOpen(true)}
               onOpenNovoDespacho={() => {
                 setRegistroEmEdicao(null);
+                setAutoPreencherChegada(false);
                 setViaturasApoio([]);
                 setIsDispatchModalOpen(true);
               }}
@@ -1080,6 +1085,7 @@ export default function App() {
               onPageChange={setCurrentPage}
               onEdit={r => {
                 setRegistroEmEdicao(r);
+                setAutoPreencherChegada(false);
                 setViaturasApoio([]);
                 setIsDispatchModalOpen(true);
               }}
@@ -1128,6 +1134,7 @@ export default function App() {
             }}
             onOpenRegistro={reg => {
               setRegistroEmEdicao(reg);
+              setAutoPreencherChegada(false);
               setViaturasApoio([]);
               setIsDispatchModalOpen(true);
             }}
@@ -1140,6 +1147,7 @@ export default function App() {
         isOpen={isDispatchModalOpen}
         onClose={() => setIsDispatchModalOpen(false)}
         registroEmEdicao={registroEmEdicao}
+        autoPreencherChegada={autoPreencherChegada}
         onSave={handleSaveDispatch}
         viaturasLista={viaturas.map(v => v.prefixo)}
         militaresLista={militares}

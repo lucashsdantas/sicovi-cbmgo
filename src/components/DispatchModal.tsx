@@ -11,6 +11,7 @@ interface DispatchModalProps {
   isOpen: boolean;
   onClose: () => void;
   registroEmEdicao: RegistroDespacho | null;
+  autoPreencherChegada?: boolean;
   onSave: (principal: Partial<RegistroDespacho>, apoios: ViaturaApoioItem[]) => void;
   viaturasLista: string[];
   militaresLista: string[];
@@ -31,6 +32,7 @@ export const DispatchModal: React.FC<DispatchModalProps> = ({
   isOpen,
   onClose,
   registroEmEdicao,
+  autoPreencherChegada = false,
   onSave,
   viaturasLista,
   militaresLista,
@@ -114,15 +116,20 @@ export const DispatchModal: React.FC<DispatchModalProps> = ({
           setSaida(formatarIsoParaInputLocal(registroEmEdicao.saida));
           setKmSaida(registroEmEdicao.kmSaida !== undefined ? registroEmEdicao.kmSaida : '');
 
-          // Caso a viatura esteja fora da OBM (sem chegada registrada), preenche automaticamente a data/hora atual:
+          // Caso a viatura esteja fora da OBM (sem chegada registrada), preenche automaticamente a data/hora atual apenas se acionada pelo painel de viaturas:
           const estaFora = !registroEmEdicao.chegada || String(registroEmEdicao.chegada).trim() === '' || String(registroEmEdicao.chegada).toUpperCase() === 'EM ABERTO';
           if (estaFora) {
-            const fuso = formatarIsoParaInputLocal(getAgoraBrasilia());
-            setChegada(fuso);
-            setKmChegada('');
-            setTimeout(() => {
-              kmChegadaInputRef.current?.focus();
-            }, 150);
+            if (autoPreencherChegada) {
+              const fuso = formatarIsoParaInputLocal(getAgoraBrasilia());
+              setChegada(fuso);
+              setKmChegada('');
+              setTimeout(() => {
+                kmChegadaInputRef.current?.focus();
+              }, 150);
+            } else {
+              setChegada('');
+              setKmChegada('');
+            }
           } else {
             setChegada(formatarIsoParaInputLocal(registroEmEdicao.chegada));
             setKmChegada(registroEmEdicao.kmChegada !== undefined ? registroEmEdicao.kmChegada : '');
@@ -144,7 +151,7 @@ export const DispatchModal: React.FC<DispatchModalProps> = ({
         setKmChegada('');
       }
     }
-  }, [isOpen, registroEmEdicao]);
+  }, [isOpen, registroEmEdicao, autoPreencherChegada]);
 
   useEffect(() => {
     if (!isOpen) return;
