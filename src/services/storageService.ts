@@ -11,6 +11,7 @@ const STORAGE_KEY_OPERADORES = 'sicovi_operadores';
 const STORAGE_KEY_SCRIPT_URL = 'sicovi_gas_script_url';
 const STORAGE_KEY_PROXIMO_ID = 'sicovi_proximo_id';
 const STORAGE_KEY_NATUREZAS = 'sicovi_historico_naturezas';
+const STORAGE_KEY_PENDING_SYNC = 'sicovi_pending_cloud_sync';
 
 export const DEFAULT_NATUREZAS = [
   'APH Clínico',
@@ -78,18 +79,22 @@ export const DEFAULT_ESCALAS: EscalaItem[] = [];
 export const DEFAULT_REGISTROS: RegistroDespacho[] = [];
 
 // Helper para sincronizar com o servidor central Express (/api/db/save)
-export async function syncComServidorCentral(dados: Record<string, any>): Promise<void> {
+export async function syncComServidorCentral(dados: Record<string, any>): Promise<boolean> {
   try {
     if (typeof window !== 'undefined') {
-      await fetch('/api/db/save', {
+      const bodyStr = JSON.stringify(dados);
+      const res = await fetch('/api/db/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(dados)
+        body: bodyStr,
+        keepalive: bodyStr.length < 60000
       });
+      return res.ok;
     }
   } catch (err) {
     console.warn('Servidor central offline ou não acessível:', err);
   }
+  return false;
 }
 
 export function normalizarCategoriaViatura(cat: string, prefixo = ''): string {
@@ -896,12 +901,14 @@ export const storageService = {
   },
 
   async obterMaiorIdNuvemAsync(): Promise<number> {
-    try {
-      await this.carregarDoBancoCentral();
-    } catch {}
+    const [, maxSupabase] = await Promise.all([
+      this.carregarDoBancoCentral().catch(() => false),
+      this.obterMaiorIdSupabase().catch(() => null)
+    ]);
 
-    const maxId = this.getMaiorIdRegistros();
-    const prox = maxId > 0 ? maxId + 1 : this.getProximoId();
+    const maxLocal = this.getMaiorIdRegistros();
+    const maiorReal = Math.max(maxLocal, maxSupabase || 0);
+    const prox = maiorReal > 0 ? maiorReal + 1 : this.getProximoId();
     this.setProximoId(prox);
     return prox;
   },
@@ -926,6 +933,239 @@ export const storageService = {
     return null;
   },
 
+  getPendentesCloudSync(): RegistroDespacho[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_PENDING_SYNC);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+
+  enfileirarPendenteCloudSync(item: RegistroDespacho): void {
+    try {
+      const lista = this.getPendentesCloudSync();
+      const idx = lista.findIndex(p => Number(p.id) === Number(item.id) || String(p.id) === String(item.id));
+      if (idx !== -1) {
+        lista[idx] = item;
+      } else {
+        lista.push(item);
+      }
+      localStorage.setItem(STORAGE_KEY_PENDING_SYNC, JSON.stringify(lista));
+    } catch {}
+  },
+
+  removerPendenteCloudSync(id: number | string): void {
+    try {
+      const lista = this.getPendentesCloudSync().filter(
+        p => Number(p.id) !== Number(id) && String(p.id) !== String(id)
+      );
+      if (lista.length === 0) {
+        localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
+      } else {
+        localStorage.setItem(STORAGE_KEY_PENDING_SYNC, JSON.stringify(lista));
+      }
+    } catch {}
+  },
+
+  montarPayloadRegistroSupabase(novoItem: RegistroDespacho): Record<string, any> {
+    const dtSaida = parseDateTimeFormat(novoItem.saida);
+    const dtChegada = parseDateTimeFormat(novoItem.chegada);
+    // Garante segundos zerados (:00) igual ao padrão hora:minuto do ambiente desktop
+    if (dtSaida) dtSaida.setSeconds(0, 0);
+    if (dtChegada) dtChegada.setSeconds(0, 0);
+
+    const fallbackSaida = getAgoraBrasilia();
+    fallbackSaida.setSeconds(0, 0);
+
+    return {
+      id: Number(novoItem.id),
+      viatura: novoItem.viatura,
+      condutor: novoItem.condutor,
+      equipe: novoItem.equipe,
+      destino: novoItem.destino,
+      bairro: novoItem.bairro,
+      rai: novoItem.rai,
+      natureza: novoItem.natureza,
+      saida: dtSaida ? dtSaida.toISOString() : fallbackSaida.toISOString(),
+      km_saida: Number(novoItem.kmSaida) || 0,
+      chegada: dtChegada ? dtChegada.toISOString() : null,
+      km_chegada:
+        novoItem.kmChegada !== '' && novoItem.kmChegada !== null && novoItem.kmChegada !== undefined
+          ? Number(novoItem.kmChegada)
+          : null,
+      operador: novoItem.operador
+    };
+  },
+
+  async flushPendentesSupabaseAsync(): Promise<{ enviados: number; restantes: number }> {
+    const pendentes = this.getPendentesCloudSync();
+    if (pendentes.length === 0) return { enviados: 0, restantes: 0 };
+
+    const sb = getSupabase();
+    if (!sb) return { enviados: 0, restantes: pendentes.length };
+
+    let enviados = 0;
+    for (const item of pendentes) {
+      try {
+        const payload = this.montarPayloadRegistroSupabase(item);
+        const { error } = await sb.from('registros').upsert(payload, { onConflict: 'id' });
+        if (!error) {
+          this.removerPendenteCloudSync(item.id);
+          enviados++;
+        }
+      } catch {
+        // Mantém na fila para a próxima tentativa
+      }
+    }
+
+    return { enviados, restantes: this.getPendentesCloudSync().length };
+  },
+
+  /**
+   * Salva o registro localmente E aguarda confirmação real da gravação no banco de dados (Supabase / Servidor Central),
+   * com retentativas automáticas em caso de oscilação de rede mobile e fila de reenvio offline.
+   */
+  async salvarRegistroConfirmadoAsync(
+    r: Partial<RegistroDespacho>
+  ): Promise<{
+    id: number | string;
+    registros: RegistroDespacho[];
+    viaturas: ViaturaItem[];
+    novoStatus: string;
+    confirmedInCloud: boolean;
+    cloudError?: string;
+  }> {
+    let idNum: number | string = r.id || 'PENDENTE';
+    const isNovo = idNum === 'PENDENTE' || !idNum || Number(idNum) <= 0 || isNaN(Number(idNum));
+
+    // Para novos registros, sincroniza primeiro o maior ID real no Supabase + Servidor Central
+    if (isNovo) {
+      try {
+        const proxReal = await this.obterMaiorIdNuvemAsync();
+        idNum = proxReal;
+        this.setProximoId(proxReal + 1);
+      } catch {
+        idNum = this.consumirProximoId(1)[0];
+      }
+    } else {
+      idNum = Number(idNum);
+      if (idNum >= this.getProximoId()) {
+        this.setProximoId(idNum + 1);
+      }
+    }
+
+    const atuais = this.getRegistros();
+    // Formato padrão unificado Desktop + Mobile: DD/MM/YYYY HH:mm (sem segundos)
+    const saidaFmt = r.saida ? formatarDataHoraPtBr(r.saida, false) : '';
+    const chegadaFmt = r.chegada ? formatarDataHoraPtBr(r.chegada, false) : '';
+
+    const novoItem: RegistroDespacho = {
+      id: idNum,
+      viatura: (r.viatura || '').toUpperCase().trim(),
+      condutor: (r.condutor || '').trim(),
+      equipe: (r.equipe || '').trim(),
+      destino: (r.destino || '').trim(),
+      bairro: (r.bairro || '').trim(),
+      rai: (r.rai || '').trim(),
+      natureza: (r.natureza || '').trim(),
+      saida: saidaFmt,
+      kmSaida: r.kmSaida !== undefined && r.kmSaida !== '' ? Number(r.kmSaida) : '',
+      chegada: chegadaFmt,
+      kmChegada: r.kmChegada !== undefined && r.kmChegada !== '' ? Number(r.kmChegada) : '',
+      operador: (r.operador || 'Operador').trim()
+    };
+
+    const idx = atuais.findIndex(item => Number(item.id) === Number(idNum) || String(item.id) === String(idNum));
+    if (idx !== -1) {
+      atuais[idx] = novoItem;
+    } else {
+      atuais.unshift(novoItem);
+    }
+
+    atuais.sort((a, b) => Number(b.id) - Number(a.id));
+    localStorage.setItem(STORAGE_KEY_REGISTROS, JSON.stringify(atuais));
+
+    if (novoItem.natureza) {
+      this.salvarNaturezaNoHistorico(novoItem.natureza);
+    }
+
+    const viaturasAtualizadas = this.recalcularStatusTodasViaturas(atuais);
+    const vtrMatch = viaturasAtualizadas.find(v => v.prefixo.trim().toUpperCase() === novoItem.viatura);
+    const novoStatus = vtrMatch?.status || 'DISPONÍVEL';
+
+    // 1. Persiste e aguarda o Servidor Central Express (quando disponível)
+    const servidorOk = await syncComServidorCentral({
+      registros: atuais,
+      viaturas: viaturasAtualizadas,
+      proximoId: this.getProximoId()
+    });
+
+    // 2. Persiste e aguarda confirmação real do Supabase (com retentativa em caso de oscilação 4G/5G)
+    const sb = getSupabase();
+    if (!sb) {
+      return {
+        id: idNum,
+        registros: atuais,
+        viaturas: viaturasAtualizadas,
+        novoStatus,
+        confirmedInCloud: true
+      };
+    }
+
+    const payload = this.montarPayloadRegistroSupabase(novoItem);
+    let confirmedInCloud = false;
+    let lastErrorMsg = '';
+
+    for (let tentativa = 1; tentativa <= 3; tentativa++) {
+      try {
+        const { data, error } = await sb
+          .from('registros')
+          .upsert(payload, { onConflict: 'id' })
+          .select('id')
+          .single();
+
+        if (!error && data) {
+          confirmedInCloud = true;
+          this.removerPendenteCloudSync(idNum);
+          if (vtrMatch) {
+            await sb
+              .from('viaturas')
+              .update({ status: novoStatus })
+              .eq('prefixo', vtrMatch.prefixo);
+          }
+          break;
+        }
+        lastErrorMsg = error?.message || 'O banco de dados não retornou confirmação do registro.';
+      } catch (err: any) {
+        lastErrorMsg = err?.message || 'Falha de conexão com o banco de dados.';
+      }
+
+      if (tentativa < 3) {
+        await new Promise(resolve => setTimeout(resolve, tentativa * 450));
+      }
+    }
+
+    if (!confirmedInCloud) {
+      // Enfileira para reenvio automático assim que o sinal voltar e informa o usuário com clareza
+      this.enfileirarPendenteCloudSync(novoItem);
+    } else {
+      // Aproveita a conexão ativa para esvaziar eventuais pendências anteriores
+      this.flushPendentesSupabaseAsync().catch(() => {});
+    }
+
+    return {
+      id: idNum,
+      registros: atuais,
+      viaturas: viaturasAtualizadas,
+      novoStatus,
+      confirmedInCloud: confirmedInCloud || (!isSupabaseConfigured() && servidorOk),
+      cloudError: confirmedInCloud ? undefined : lastErrorMsg
+    };
+  },
+
   salvarRegistro(r: Partial<RegistroDespacho>): { id: number | string; registros: RegistroDespacho[]; viaturas: ViaturaItem[]; novoStatus: string } {
     const atuais = this.getRegistros();
     let idNum: number | string = r.id || 'PENDENTE';
@@ -940,8 +1180,8 @@ export const storageService = {
       }
     }
 
-    const saidaFmt = r.saida ? formatarDataHoraPtBr(r.saida) : '';
-    const chegadaFmt = r.chegada ? formatarDataHoraPtBr(r.chegada) : '';
+    const saidaFmt = r.saida ? formatarDataHoraPtBr(r.saida, false) : '';
+    const chegadaFmt = r.chegada ? formatarDataHoraPtBr(r.chegada, false) : '';
 
     const novoItem: RegistroDespacho = {
       id: idNum,
@@ -987,28 +1227,19 @@ export const storageService = {
       proximoId: this.getProximoId()
     });
 
-    // Persistência assíncrona no Supabase
+    // Persistência no Supabase com fallback para fila local em caso de erro
     const sb = getSupabase();
     if (sb) {
-      const dtSaida = parseDateTimeFormat(novoItem.saida);
-      const dtChegada = parseDateTimeFormat(novoItem.chegada);
-      const payload: any = {
-        id: idNum,
-        viatura: novoItem.viatura,
-        condutor: novoItem.condutor,
-        equipe: novoItem.equipe,
-        destino: novoItem.destino,
-        bairro: novoItem.bairro,
-        rai: novoItem.rai,
-        natureza: novoItem.natureza,
-        saida: dtSaida ? dtSaida.toISOString() : new Date().toISOString(),
-        km_saida: Number(novoItem.kmSaida) || 0,
-        chegada: dtChegada ? dtChegada.toISOString() : null,
-        km_chegada: (novoItem.kmChegada !== '' && novoItem.kmChegada !== null && novoItem.kmChegada !== undefined) ? Number(novoItem.kmChegada) : null,
-        operador: novoItem.operador
-      };
-
-      sb.from('registros').upsert(payload, { onConflict: 'id' }).then();
+      const payload = this.montarPayloadRegistroSupabase(novoItem);
+      sb.from('registros')
+        .upsert(payload, { onConflict: 'id' })
+        .then(({ error }) => {
+          if (error) {
+            this.enfileirarPendenteCloudSync(novoItem);
+          } else {
+            this.removerPendenteCloudSync(idNum);
+          }
+        });
 
       if (vtrMatch) {
         sb.from('viaturas').update({ status: novoStatus }).eq('prefixo', vtrMatch.prefixo).then();
@@ -1026,7 +1257,7 @@ export const storageService = {
 
     // 1. Principal
     const idPrincipal = idsCriados[0];
-    const saidaFmt = lista.principal.saida ? formatarDataHoraPtBr(lista.principal.saida) : '';
+    const saidaFmt = lista.principal.saida ? formatarDataHoraPtBr(lista.principal.saida, false) : '';
     const itemPrincipal: RegistroDespacho = {
       id: idPrincipal,
       viatura: (lista.principal.viatura || '').toUpperCase().trim(),
@@ -2307,6 +2538,11 @@ export const storageService = {
       }
 
       // 6. Registros de Deslocamento
+      // Antes de baixar da nuvem, tenta enviar registros locais pendentes para não perdê-los
+      try {
+        await this.flushPendentesSupabaseAsync();
+      } catch {}
+
       let queryRegs = sb.from('registros').select('*');
       if (limiteDias && limiteDias > 0) {
         const dtLimite = new Date();
@@ -2343,13 +2579,24 @@ export const storageService = {
             bairro: r.bairro || '',
             rai: r.rai || '',
             natureza: r.natureza || '',
-            saida: r.saida ? formatarDataHoraPtBr(r.saida) : '',
+            saida: r.saida ? formatarDataHoraPtBr(r.saida, false) : '',
             kmSaida: r.km_saida,
-            chegada: r.chegada ? formatarDataHoraPtBr(r.chegada) : '',
+            chegada: r.chegada ? formatarDataHoraPtBr(r.chegada, false) : '',
             kmChegada: r.km_chegada || '',
             operador: r.operador
-          }))
-          .sort((a, b) => Number(b.id) - Number(a.id));
+          }));
+
+        // Preserva registros que ainda estejam na fila pendente (caso falhe reenvio acima)
+        const aindaPendentes = this.getPendentesCloudSync();
+        if (aindaPendentes.length > 0) {
+          const mapa = new Map<string, RegistroDespacho>();
+          novosFormatados.forEach(item => mapa.set(String(item.id), item));
+          aindaPendentes.forEach(item => mapa.set(String(item.id), item));
+          novosFormatados.length = 0;
+          novosFormatados.push(...Array.from(mapa.values()));
+        }
+
+        novosFormatados.sort((a, b) => Number(b.id) - Number(a.id));
 
         localStorage.setItem(STORAGE_KEY_REGISTROS, JSON.stringify(novosFormatados));
         // Sincroniza com o servidor central Express substituindo o estado

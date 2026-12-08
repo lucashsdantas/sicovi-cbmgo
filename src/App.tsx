@@ -720,7 +720,7 @@ export default function App() {
         message: `Comboio gravado com sucesso! Foram adicionadas ${apoios.length + 1} viaturas ao banco de dados (IDs gerados: #${res.ids.join(', #')}).`
       });
     } else {
-      const res = storageService.salvarRegistro(principal);
+      const res = await storageService.salvarRegistroConfirmadoAsync(principal);
       const vtrsAtualizadas = storageService.recalcularStatusTodasViaturas(res.registros);
       setRegistros([...res.registros]);
       setViaturas([...vtrsAtualizadas]);
@@ -744,16 +744,31 @@ export default function App() {
       }
 
       const isEdit = Boolean(registroEmEdicao && registroEmEdicao.id !== 'PENDENTE');
-      showToast(
-        isEdit ? 'Registro Atualizado!' : 'Registro Salvo!',
-        `Despacho #${res.id} ${isEdit ? 'atualizado' : 'gravado'} com sucesso no banco de dados.`
-      );
+      if (res.confirmedInCloud) {
+        showToast(
+          isEdit ? 'Registro Atualizado!' : 'Registro Salvo!',
+          `Despacho #${res.id} ${isEdit ? 'atualizado' : 'gravado'} com sucesso no banco de dados.`
+        );
+      } else {
+        showToast(
+          'Falha ao Confirmar na Nuvem',
+          `Despacho #${res.id} mantido na fila local para reenvio automático (${res.cloudError || 'instabilidade de rede'}).`,
+          'error'
+        );
+      }
+
       setSuccessModal({
         isOpen: true,
-        title: isEdit ? 'Registro Atualizado no Banco de Dados!' : 'Registro Salvo no Banco de Dados!',
-        message: isEdit
-          ? `As modificações da viatura ${principal.viatura || ''} (Registro #${res.id}) foram atualizadas com sucesso no banco de dados central e na nuvem!`
-          : `O despacho da viatura ${principal.viatura || ''} (Registro #${res.id}) foi gravado com sucesso no banco de dados central e na nuvem!`
+        title: res.confirmedInCloud
+          ? isEdit
+            ? 'Registro Atualizado no Banco de Dados!'
+            : 'Registro Salvo no Banco de Dados!'
+          : 'Salvo Localmente — Pendente de Envio à Nuvem',
+        message: res.confirmedInCloud
+          ? isEdit
+            ? `As modificações da viatura ${principal.viatura || ''} (Registro #${res.id}) foram atualizadas com sucesso no banco de dados central e na nuvem!`
+            : `O despacho da viatura ${principal.viatura || ''} (Registro #${res.id}) foi gravado com sucesso no banco de dados central e na nuvem!`
+          : `O despacho da viatura ${principal.viatura || ''} (Registro #${res.id}) não recebeu confirmação do banco de dados na nuvem (${res.cloudError || 'erro de rede'}). Ele foi mantido na fila local para sincronização automática assim que a conexão estabilizar.`
       });
     }
   };

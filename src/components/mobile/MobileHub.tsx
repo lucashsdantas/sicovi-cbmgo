@@ -14,10 +14,12 @@ import {
   Ambulance,
   Truck,
   Car,
-  ExternalLink
+  ExternalLink,
+  Loader2
 } from 'lucide-react';
 import { ViaturaItem, RegistroDespacho, CategoriaViatura } from '../../types/sicovi';
 import { storageService, formatarDataHoraPtBr, getAgoraBrasilia, getAgoraIsoBrasilia, isDestinoOcorrencia } from '../../services/storageService';
+import { isSupabaseConfigured } from '../../services/supabaseClient';
 import { soundEffects } from '../../utils/soundEffects';
 import { getUrlAtendimentoSsp, hasValidRai } from '../../utils/occurrenceLink';
 
@@ -99,6 +101,10 @@ export const MobileHub: React.FC<MobileHubProps> = ({
 
   // Mensagem de erro inline (sem alert HTML)
   const [erroModal, setErroModal] = useState<string | null>(null);
+  // Controle de gravação ativa no banco de dados (impede duplo clique e exibição prematura de sucesso)
+  const [salvando, setSalvando] = useState(false);
+  const salvandoRef = useRef(false);
+  const ultimoIdTentativaSaidaRef = useRef<number | string | null>(null);
 
   // Modal de Confirmação / Sucesso (sem alert HTML)
   const [feedbackModal, setFeedbackModal] = useState<{
@@ -213,6 +219,7 @@ export const MobileHub: React.FC<MobileHubProps> = ({
 
     // Viatura Disponível: abre tela de Saída
     const ultimoKm = storageService.getUltimoKm(vtr.prefixo);
+    ultimoIdTentativaSaidaRef.current = null;
     setKmSaidaInput(ultimoKm !== null && ultimoKm > 0 ? ultimoKm : 0);
     setVtrSelecionadaParaSaida(vtr);
     setDestinoSelecionado('OCORRÊNCIA');
@@ -221,13 +228,22 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     setModalSaidaOpen(true);
   };
 
-  // Sincronização periódica contínua em tempo real (a cada 3.5s e ao focar a tela no celular)
+  // Sincronização periódica contínua (pausada durante gravação ativa para evitar corrida de dados)
   useEffect(() => {
     let cancelado = false;
     const sincronizarComServidor = async () => {
+      if (salvandoRef.current) return;
       try {
-        await storageService.carregarDoBancoCentral();
-        if (!cancelado) {
+        // Primeiro esvazia eventuais registros locais pendentes na fila de envio
+        await storageService.flushPendentesSupabaseAsync().catch(() => {});
+
+        if (isSupabaseConfigured()) {
+          await storageService.sincronizarComSupabase();
+        } else {
+          await storageService.carregarDoBancoCentral();
+        }
+
+        if (!cancelado && !salvandoRef.current) {
           onRefreshData();
         }
       } catch (e) {
@@ -235,7 +251,7 @@ export const MobileHub: React.FC<MobileHubProps> = ({
       }
     };
 
-    const timer = setInterval(sincronizarComServidor, 3500);
+    const timer = setInterval(sincronizarComServidor, 8000);
 
     const handleVisChange = () => {
       if (document.visibilityState === 'visible') {
@@ -245,15 +261,20 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     const handleFocus = () => {
       sincronizarComServidor();
     };
+    const handleOnline = () => {
+      sincronizarComServidor();
+    };
 
     document.addEventListener('visibilitychange', handleVisChange);
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
 
     return () => {
       cancelado = true;
       clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisChange);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
     };
   }, [onRefreshData]);
 
@@ -314,10 +335,10 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     setKmFechamentoAnterior(novo);
   };
 
-  // Confirmar Saída
+  // Confirmar Saída (aguarda confirmação real no banco de dados antes de exibir sucesso)
   const handleConfirmarSaida = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!vtrSelecionadaParaSaida) return;
+    if (!vtrSelecionadaParaSaida || salvandoRef.current) return;
 
     const kmNum = Number(kmSaidaInput);
     if (isNaN(kmNum) || kmNum < 0) {
@@ -326,55 +347,66 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     }
 
     setErroModal(null);
+    setSalvando(true);
+    salvandoRef.current = true;
 
-    // Sincroniza com o servidor central antes de gerar o ID para garantir o último ID somado com 1
     try {
-      await storageService.carregarDoBancoCentral();
-    } catch {}
+      // Fuso horário oficial de Brasília (UTC-3), formato hora e minuto (DD/MM/YYYY HH:mm) idêntico ao desktop
+      const dataHoraSaidaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), false);
 
-    // Fuso horário oficial de Brasília (UTC-3), idêntico ao desktop
-    const dataHoraSaidaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), true);
+      // Obtém equipe escalada para a viatura se disponível
+      const escalaAtiva = storageService.getEscalas().find(
+        esc => esc.viatura.trim().toUpperCase() === vtrSelecionadaParaSaida.prefixo.trim().toUpperCase()
+      );
 
-    // Obtém equipe escalada para a viatura se disponível
-    const escalaAtiva = storageService.getEscalas().find(
-      esc => esc.viatura.trim().toUpperCase() === vtrSelecionadaParaSaida.prefixo.trim().toUpperCase()
-    );
+      const payload: Partial<RegistroDespacho> = {
+        id: ultimoIdTentativaSaidaRef.current || 'PENDENTE', // Reaproveita o mesmo ID se for retentativa de rede
+        viatura: vtrSelecionadaParaSaida.prefixo.toUpperCase().trim(),
+        condutor: condutor.trim(),
+        operador: condutor.trim(), // Regra: condutor e operador têm mesmo valor no mobile
+        equipe: escalaAtiva?.equipe || '',
+        destino: destinoSelecionado,
+        natureza: naturezaInput.trim() || destinoSelecionado,
+        bairro: bairroInput.trim(),
+        rai: '',
+        saida: dataHoraSaidaFmt,
+        kmSaida: kmNum,
+        chegada: '',
+        kmChegada: ''
+      };
 
-    const payload: Partial<RegistroDespacho> = {
-      id: 'PENDENTE', // Exatamente como no desktop: atribui o último ID existente somado com 1
-      viatura: vtrSelecionadaParaSaida.prefixo.toUpperCase().trim(),
-      condutor: condutor.trim(),
-      operador: condutor.trim(), // Regra: condutor e operador têm mesmo valor no mobile
-      equipe: escalaAtiva?.equipe || '',
-      destino: destinoSelecionado,
-      natureza: naturezaInput.trim() || destinoSelecionado,
-      bairro: bairroInput.trim(),
-      rai: '',
-      saida: dataHoraSaidaFmt,
-      kmSaida: kmNum,
-      chegada: '',
-      kmChegada: ''
-    };
+      const res = await storageService.salvarRegistroConfirmadoAsync(payload);
+      onRefreshData();
 
-    const res = storageService.salvarRegistro(payload);
-    soundEffects.playDeparture();
-    onRefreshData();
+      if (!res.confirmedInCloud) {
+        ultimoIdTentativaSaidaRef.current = res.id;
+        setErroModal(
+          `Não foi possível confirmar o envio ao banco de dados (${res.cloudError || 'instabilidade de internet'}). O registro #${res.id} ficou salvo na fila local. Aguarde o sinal e toque em "Confirmar Saída" novamente para garantir a gravação.`
+        );
+        return;
+      }
 
-    setModalSaidaOpen(false);
-    setFeedbackModal({
-      isOpen: true,
-      tipo: 'saida',
-      titulo: 'Deslocamento Salvo no Banco de Dados!',
-      mensagem: `Viatura ${vtrSelecionadaParaSaida.prefixo} despachada (Registro #${res.id}) com destino a ${destinoSelecionado}. Gravado e sincronizado no banco de dados com sucesso!`,
-      viaturaPrefixo: vtrSelecionadaParaSaida.prefixo,
-      idRegistro: res.id
-    });
+      ultimoIdTentativaSaidaRef.current = null;
+      soundEffects.playDeparture();
+      setModalSaidaOpen(false);
+      setFeedbackModal({
+        isOpen: true,
+        tipo: 'saida',
+        titulo: 'Deslocamento Salvo no Banco de Dados!',
+        mensagem: `Viatura ${vtrSelecionadaParaSaida.prefixo} despachada às ${dataHoraSaidaFmt.slice(11, 16)} (Registro #${res.id}) com destino a ${destinoSelecionado}. Gravação confirmada no banco de dados com sucesso!`,
+        viaturaPrefixo: vtrSelecionadaParaSaida.prefixo,
+        idRegistro: res.id
+      });
+    } finally {
+      salvandoRef.current = false;
+      setSalvando(false);
+    }
   };
 
-  // Confirmar Chegada
-  const handleConfirmarChegada = (e: React.FormEvent) => {
+  // Confirmar Chegada (aguarda confirmação real no banco de dados antes de exibir sucesso)
+  const handleConfirmarChegada = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!vtrChegada || !registroAtivoChegada) return;
+    if (!vtrChegada || !registroAtivoChegada || salvandoRef.current) return;
 
     const kc = Number(kmChegadaInput);
     const ks = Number(registroAtivoChegada.kmSaida);
@@ -390,36 +422,50 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     }
 
     setErroModal(null);
+    setSalvando(true);
+    salvandoRef.current = true;
 
-    // Fuso horário oficial de Brasília (UTC-3), idêntico ao desktop
-    const dataHoraChegadaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), true);
+    try {
+      // Fuso horário oficial de Brasília (UTC-3), formato hora e minuto (DD/MM/YYYY HH:mm) idêntico ao desktop
+      const dataHoraChegadaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), false);
 
-    const payloadAtualizado: Partial<RegistroDespacho> = {
-      ...registroAtivoChegada,
-      chegada: dataHoraChegadaFmt,
-      kmChegada: kc,
-      operador: condutor.trim()
-    };
+      const payloadAtualizado: Partial<RegistroDespacho> = {
+        ...registroAtivoChegada,
+        chegada: dataHoraChegadaFmt,
+        kmChegada: kc,
+        operador: condutor.trim()
+      };
 
-    const res = storageService.salvarRegistro(payloadAtualizado);
-    soundEffects.playArrival();
-    onRefreshData();
+      const res = await storageService.salvarRegistroConfirmadoAsync(payloadAtualizado);
+      onRefreshData();
 
-    setModalChegadaOpen(false);
-    setFeedbackModal({
-      isOpen: true,
-      tipo: 'chegada',
-      titulo: 'Retorno Salvo no Banco de Dados!',
-      mensagem: `Viatura ${vtrChegada.prefixo} liberada e disponível (${kc - ks} km percorridos). Registro #${res.id} atualizado no banco de dados com sucesso!`,
-      viaturaPrefixo: vtrChegada.prefixo,
-      idRegistro: res.id
-    });
+      if (!res.confirmedInCloud) {
+        setErroModal(
+          `Não foi possível confirmar o retorno no banco de dados (${res.cloudError || 'instabilidade de internet'}). Verifique a conexão e toque em "Confirmar Retorno" novamente.`
+        );
+        return;
+      }
+
+      soundEffects.playArrival();
+      setModalChegadaOpen(false);
+      setFeedbackModal({
+        isOpen: true,
+        tipo: 'chegada',
+        titulo: 'Retorno Salvo no Banco de Dados!',
+        mensagem: `Viatura ${vtrChegada.prefixo} liberada às ${dataHoraChegadaFmt.slice(11, 16)} (${kc - ks} km percorridos). Registro #${res.id} confirmado no banco de dados com sucesso!`,
+        viaturaPrefixo: vtrChegada.prefixo,
+        idRegistro: res.id
+      });
+    } finally {
+      salvandoRef.current = false;
+      setSalvando(false);
+    }
   };
 
   // Finalizar deslocamento anterior esquecido e abrir novo para o condutor atual
-  const handleResolverConflitoEFatiar = (e: React.FormEvent) => {
+  const handleResolverConflitoEFatiar = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!conflitoVtr || !conflitoRegistro) return;
+    if (!conflitoVtr || !conflitoRegistro || salvandoRef.current) return;
 
     const kc = Number(kmFechamentoAnterior);
     const ks = Number(conflitoRegistro.kmSaida);
@@ -435,27 +481,43 @@ export const MobileHub: React.FC<MobileHubProps> = ({
     }
 
     setErroModal(null);
+    setSalvando(true);
+    salvandoRef.current = true;
 
-    const dataHoraChegadaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), true);
+    try {
+      const dataHoraChegadaFmt = formatarDataHoraPtBr(getAgoraBrasilia(), false);
 
-    // Finaliza o deslocamento anterior preservando o condutor original que deu a saída
-    const regFinalizado: Partial<RegistroDespacho> = {
-      ...conflitoRegistro,
-      chegada: dataHoraChegadaFmt,
-      kmChegada: kc,
-      operador: conflitoRegistro.condutor
-    };
-    storageService.salvarRegistro(regFinalizado);
+      // Finaliza o deslocamento anterior preservando o condutor original que deu a saída
+      const regFinalizado: Partial<RegistroDespacho> = {
+        ...conflitoRegistro,
+        chegada: dataHoraChegadaFmt,
+        kmChegada: kc,
+        operador: conflitoRegistro.condutor
+      };
+      const res = await storageService.salvarRegistroConfirmadoAsync(regFinalizado);
+      onRefreshData();
 
-    setModalConflitoOpen(false);
+      if (!res.confirmedInCloud) {
+        setErroModal(
+          `Não foi possível confirmar o encerramento no banco de dados (${res.cloudError || 'instabilidade de internet'}). Tente novamente.`
+        );
+        return;
+      }
 
-    // Imediatamente abre o formulário de saída para o condutor atual
-    setVtrSelecionadaParaSaida(conflitoVtr);
-    setKmSaidaInput(kc);
-    setDestinoSelecionado('OCORRÊNCIA');
-    setNaturezaInput('');
-    setBairroInput('');
-    setModalSaidaOpen(true);
+      setModalConflitoOpen(false);
+
+      // Imediatamente abre o formulário de saída para o condutor atual
+      ultimoIdTentativaSaidaRef.current = null;
+      setVtrSelecionadaParaSaida(conflitoVtr);
+      setKmSaidaInput(kc);
+      setDestinoSelecionado('OCORRÊNCIA');
+      setNaturezaInput('');
+      setBairroInput('');
+      setModalSaidaOpen(true);
+    } finally {
+      salvandoRef.current = false;
+      setSalvando(false);
+    }
   };
 
   // Helper para formatar a data/hora abreviada para o card ocupado (ex: 27/10 08:28) no fuso de Brasília
@@ -849,16 +911,25 @@ export const MobileHub: React.FC<MobileHubProps> = ({
               <div className="pt-2 space-y-2">
                 <button
                   type="submit"
-                  className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-indigo-600/30 cursor-pointer transition-all"
+                  disabled={salvando}
+                  className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-indigo-600/30 cursor-pointer disabled:cursor-wait transition-all flex items-center justify-center gap-2"
                 >
-                  CONFIRMAR SAÍDA
+                  {salvando ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>SALVANDO NO BANCO...</span>
+                    </>
+                  ) : (
+                    <span>CONFIRMAR SAÍDA</span>
+                  )}
                 </button>
 
                 {/* Botão Cancelar ou Voltar caso selecionou viatura errada */}
                 <button
                   type="button"
+                  disabled={salvando}
                   onClick={() => setModalSaidaOpen(false)}
-                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 disabled:opacity-40 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Cancelar / Voltar</span>
@@ -995,14 +1066,23 @@ export const MobileHub: React.FC<MobileHubProps> = ({
               <div className="pt-2 space-y-2">
                 <button
                   type="submit"
-                  className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-indigo-600/30 cursor-pointer transition-all"
+                  disabled={salvando}
+                  className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-400 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-indigo-600/30 cursor-pointer disabled:cursor-wait transition-all flex items-center justify-center gap-2"
                 >
-                  CONFIRMAR RETORNO / CHEGADA
+                  {salvando ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>SALVANDO NO BANCO...</span>
+                    </>
+                  ) : (
+                    <span>CONFIRMAR RETORNO / CHEGADA</span>
+                  )}
                 </button>
 
                 {/* Botão de Resolução caso seja saída esquecida de outro militar */}
                 <button
                   type="button"
+                  disabled={salvando}
                   onClick={() => {
                     setModalChegadaOpen(false);
                     setConflitoVtr(vtrChegada);
@@ -1010,15 +1090,16 @@ export const MobileHub: React.FC<MobileHubProps> = ({
                     setKmFechamentoAnterior(kmChegadaInput);
                     setModalConflitoOpen(true);
                   }}
-                  className="w-full py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl text-[11px] font-bold uppercase transition-all cursor-pointer"
+                  className="w-full py-2 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 text-amber-800 rounded-xl text-[11px] font-bold uppercase transition-all cursor-pointer"
                 >
                   Saída de outro militar? Finalizar e iniciar nova saída
                 </button>
 
                 <button
                   type="button"
+                  disabled={salvando}
                   onClick={() => setModalChegadaOpen(false)}
-                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 disabled:opacity-40 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Cancelar / Voltar</span>
@@ -1101,15 +1182,24 @@ export const MobileHub: React.FC<MobileHubProps> = ({
               <div className="pt-2 space-y-2">
                 <button
                   type="submit"
-                  className="w-full py-4 bg-amber-600 hover:bg-amber-700 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-amber-600/30 cursor-pointer transition-all"
+                  disabled={salvando}
+                  className="w-full py-4 bg-amber-600 hover:bg-amber-700 disabled:bg-amber-400 active:scale-98 text-white rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider shadow-lg shadow-amber-600/30 cursor-pointer disabled:cursor-wait transition-all flex items-center justify-center gap-2"
                 >
-                  FINALIZAR E INICIAR MINHA SAÍDA
+                  {salvando ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>SALVANDO NO BANCO...</span>
+                    </>
+                  ) : (
+                    <span>FINALIZAR E INICIAR MINHA SAÍDA</span>
+                  )}
                 </button>
 
                 <button
                   type="button"
+                  disabled={salvando}
                   onClick={() => setModalConflitoOpen(false)}
-                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2.5 text-slate-500 hover:text-slate-800 disabled:opacity-40 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Cancelar / Voltar</span>
